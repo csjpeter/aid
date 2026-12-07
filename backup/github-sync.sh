@@ -188,17 +188,18 @@ discover_local_repos() {
 
         if ! origin_url=$(git -C "$dir" config --get remote.origin.url); then origin_url=""; fi
         if [[ -z "$origin_url" ]]; then
-            warn "[helyi/$repo_dir_name] Nincs origin remote – kihagyva."
+            warn "[helyi/$repo_dir_name] Nincs origin remote – kihagyva." >&2
             continue
         fi
 
         full_name=$(parse_github_full_name "$origin_url")
         if [[ -z "$full_name" ]]; then
-            warn "[helyi/$repo_dir_name] Nem GitHub remote: $origin_url – kihagyva."
+            warn "[helyi/$repo_dir_name] Nem GitHub remote: $origin_url – kihagyva." >&2
             continue
         fi
 
-        log "[helyi/$repo_dir_name] Felderített repó: $full_name  ($dir)"
+        # stdout is the result of this function, messages go to stderr
+        log "[helyi/$repo_dir_name] Felderített repó: $full_name  ($dir)" >&2
         printf '%s\t%s\n' "$full_name" "$dir"
     done
 }

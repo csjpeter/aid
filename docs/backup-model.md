@@ -31,8 +31,29 @@ Output goes to `~/aid-backup.log` (each `auto` run starts with a timestamp
 line). `aid-backup status` shows the state of every backup; `aid-backup all`
 runs every step unconditionally and reports each failure.
 
+## E-mail alerts
+
+`auto` sends an e-mail when a step fails, when `t14`/`github` have had no
+successful run for 72 h because t14 is unreachable, and when a stuck run has
+blocked `claude` for 24 h. At most one e-mail per problem per day.
+
+Addresses live outside the repository, in `~/.config/aid-backup/notify.conf`:
+
+```
+MAIL_FROM=sender@example.org          # an email-cli account with SMTP
+MAIL_TO="one@example.org two@example.org"
+```
+
+No e-mail can be sent while the machine is off or cron does not run.
+Only one `auto` run is active at a time (`flock`).
+
 ## Guarantees
 
+- A Claude snapshot gets a name only when it is complete. A failed or partial
+  copy stays in `hourly/.partial` (one, reused), and nothing is promoted or
+  pruned, so an incomplete backup never pushes out a good one. An empty source
+  (unmounted network folder) counts as a failure.
+- `~/.claude/jobs/*/tmp` (scratch space of background jobs) is not backed up.
 - `github-sync.sh` never deletes a local branch, tag or commit; a force push
   on the remote is saved as a `backup/<timestamp>/...` tag; only fast-forward
   merges happen. (If the remote history was rewritten on purpose, e.g. to

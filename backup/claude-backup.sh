@@ -18,6 +18,9 @@ BACKUP_TARGETS=(
     "$HOME/.local/share/claude-userdata:${BACKUP_ROOT_USERDATA:-$HOME/backup/claude-userdata}"
 )
 
+# Scratch space of background jobs (clones, build trees): never worth keeping.
+RSYNC_EXCLUDES=(--exclude='/jobs/*/tmp/')
+
 # --refresh: update the current hour's snapshot even if it already exists
 REFRESH=false
 HOURLY_KEEP=24
@@ -174,22 +177,42 @@ backup_one_target() {
 
     # ── Hourly snapshot ──────────────────────────────────────────────────────
 
+    # Only a complete snapshot gets a name. It is built in a hidden directory,
+    # which is not counted, promoted or restored. On any failure that directory
+    # stays (a single one, reused by the next run) and NOTHING is pruned, so an
+    # incomplete backup can never push out a good one.
     local hourly_dest="$HOURLY_DIR/$hour_label"
-    if [ -d "$hourly_dest" ] && [ "$REFRESH" = true ]; then
-        # Update this hour's snapshot in place (rsync replaces files, it does
-        # not rewrite them, so hardlinked older snapshots stay untouched).
-        rsync -a --delete "$source_dir/" "$hourly_dest/"
-        log_info "[$short_name] Refreshed hourly backup: $hour_label"
-    elif [ -d "$hourly_dest" ]; then
+    local partial="$HOURLY_DIR/.partial"
+
+    if [ -d "$hourly_dest" ] && [ "$REFRESH" != true ]; then
         log_info "[$short_name] Hourly snapshot already exists: $hour_label"
     else
-        local link_dest_arg=""
-        local latest
-        latest=$(ls -1r "$HOURLY_DIR" | head -1)
-        [ -n "$latest" ] && link_dest_arg="--link-dest=$HOURLY_DIR/$latest"
+        # An unmounted network source looks like an empty directory.
+        local first_entry
+        first_entry=$(find "$source_dir/" -mindepth 1 -print -quit)
+        if [ -z "$first_entry" ]; then
+            log_error "[$short_name] Source is empty (not mounted?): $source_dir"
+            return 1
+        fi
 
-        # shellcheck disable=SC2086
-        rsync -a --delete $link_dest_arg "$source_dir/" "$hourly_dest/"
+        local link_dest_args=() latest rc=0
+        latest=$(ls -1r "$HOURLY_DIR" | head -1)
+        [ -n "$latest" ] && link_dest_args=("--link-dest=$HOURLY_DIR/$latest")
+
+        rsync -a --delete "${RSYNC_EXCLUDES[@]}" "${link_dest_args[@]}" \
+            "$source_dir/" "$partial/" || rc=$?
+
+        # 24: files vanished while copying, normal for a directory in use.
+        if (( rc != 0 && rc != 24 )); then
+            log_error "[$short_name] INCOMPLETE backup (rsync exit $rc), kept in $partial; nothing pruned"
+            return "$rc"
+        fi
+        if [ -d "$hourly_dest" ]; then
+            ( cd "$HOURLY_DIR" && rm -rf -- "${hour_label:?}" )
+        fi
+        mv "$partial" "$hourly_dest"
+        # rsync -a copies the source's mtime to the directory; irrelevant here,
+        # snapshots are ordered by name.
         log_info "[$short_name] Created hourly backup: $hour_label"
     fi
 
@@ -226,10 +249,19 @@ backup_one_target() {
 }
 
 cmd_backup() {
+    local failed=0
     for target in "${BACKUP_TARGETS[@]}"; do
         local source_dir="${target%%:*}" backup_root="${target#*:}"
-        backup_one_target "$source_dir" "$backup_root"
+        set +e
+        ( set -e; backup_one_target "$source_dir" "$backup_root" )
+        local rc=$?
+        set -e
+        (( rc == 0 )) || failed=$((failed + 1))
     done
+    if (( failed > 0 )); then
+        log_error "Backup finished with errors in $failed target(s)."
+        return 1
+    fi
     log_info "Backup complete."
 }
 

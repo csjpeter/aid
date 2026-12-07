@@ -31,11 +31,70 @@ run_all() {
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/aid-backup"
 MAX_AGE=$((20 * 3600))
 
+NOTIFY_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/aid-backup/notify.conf"
+REMIND=$((24 * 3600))
+STALE=$((72 * 3600))
+
+# Seconds since the file was touched; a very large number if it does not exist.
+file_age() {
+    [ -e "$1" ] || { echo 999999999; return; }
+    echo $(( $(date +%s) - $(stat -c %Y "$1") ))
+}
+
+# notify KEY SUBJECT BODY: one e-mail per KEY per day. The addresses come from
+# the configuration file (MAIL_FROM, MAIL_TO: one or more, space separated), never from this repository.
+notify() {
+    local stamp="$STATE_DIR/$1.mailed" MAIL_FROM="" MAIL_TO=""
+    if [ "$(file_age "$stamp")" -lt "$REMIND" ]; then return 0; fi
+    if [ ! -r "$NOTIFY_CONF" ]; then
+        echo "[ERROR] cannot send e-mail, missing $NOTIFY_CONF" >&2; return 1
+    fi
+    . "$NOTIFY_CONF"
+    local to sent=0 failed=0
+    for to in $MAIL_TO; do
+        if email-cli "$MAIL_FROM" send -q --to "$to" --subject "$2" --body "$3"; then
+            sent=$((sent + 1))
+        else
+            echo "[ERROR] sending the notification e-mail to $to failed" >&2; failed=$((failed + 1))
+        fi
+    done
+    # One delivery is enough to hold back the reminder for a day.
+    if [ "$sent" -gt 0 ]; then touch "$stamp"; fi
+    [ "$sent" -gt 0 ] && [ "$failed" -eq 0 ]
+}
+
+# Run one backup step, keep its output, record success or send an e-mail.
+run_step() {
+    local step="$1" rc=0 out="$STATE_DIR/$1.last"
+    "$0" "$step" 2>&1 | tee "$out" || rc=${PIPESTATUS[0]}
+    if [ "$rc" -eq 0 ]; then
+        touch "$STATE_DIR/$step.ok"
+        rm -f -- "$STATE_DIR/${step:?}.mailed"
+        return 0
+    fi
+    echo "[ERROR] $step failed" >&2
+    notify "$step" "[aid-backup] $step FAILED on $(hostname)" \
+        "Backup step '$step' failed with exit code $rc at $(date '+%F %T').
+Full log: $HOME/aid-backup.log
+
+$(tail -n 40 "$out")" || echo "[ERROR] nobody was notified about $step" >&2
+    return 1
+}
+
 run_auto() {
     local failed=0 step stamp age
     echo "=== auto $(date '+%F %T') ==="
-    "$0" claude || { echo "[ERROR] claude failed" >&2; failed=$((failed + 1)); }
     mkdir -p "$STATE_DIR"
+    exec 9>"$STATE_DIR/auto.lock"
+    if ! flock -n 9; then
+        echo "[INFO] previous run is still active, skipping"
+        if [ "$(file_age "$STATE_DIR/claude.ok")" -ge "$REMIND" ]; then
+            notify stuck "[aid-backup] no backup for a day on $(hostname)" \
+                "A previous run holds the lock and claude has not succeeded for over 24 hours."
+        fi
+        return 0
+    fi
+    run_step claude || failed=$((failed + 1))
     for step in t14 github; do
         stamp="$STATE_DIR/$step.ok"
         age=$MAX_AGE
@@ -46,9 +105,13 @@ run_auto() {
         fi
         if ! ssh -o BatchMode=yes -o ConnectTimeout=5 t14 true; then
             echo "[INFO] $step: due, but t14 is not reachable, retrying next hour"
+            if [ -e "$stamp" ] && [ "$(file_age "$stamp")" -ge "$STALE" ]; then
+                notify "$step" "[aid-backup] $step is stale on $(hostname)" \
+                    "No successful '$step' backup for over 72 hours: t14 is not reachable."
+            fi
             continue
         fi
-        if "$0" "$step"; then touch "$stamp"; else echo "[ERROR] $step failed" >&2; failed=$((failed + 1)); fi
+        run_step "$step" || failed=$((failed + 1))
     done
     return "$failed"
 }

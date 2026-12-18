@@ -151,6 +151,11 @@ script_path() {
     readlink -f "$0"
 }
 
+# The hourly entry of aid-backup, which runs this script's backup itself.
+aid_backup_cron_cmd() {
+    echo "$(dirname "$(script_path)")/aid-backup auto"
+}
+
 # ── Commands ───────────────────────────────────────────────────────────────────
 
 backup_one_target() {
@@ -365,6 +370,10 @@ cmd_setup_cron() {
         log_info "Cron job already present — no change needed."
         return 0
     fi
+    if echo "$current_crontab" | grep -qF "$(aid_backup_cron_cmd)"; then
+        log_info "aid-backup auto already runs the backup hourly — no change needed."
+        return 0
+    fi
 
     (
         echo "$current_crontab"
@@ -401,8 +410,12 @@ cmd_status() {
     script=$(script_path)
 
     # Cron status
-    if crontab -l | grep -qF "$script backup"; then
+    local current_crontab
+    if ! current_crontab=$(crontab -l); then current_crontab=""; fi
+    if echo "$current_crontab" | grep -qF "$script backup"; then
         log_info "Cron job: active (hourly)"
+    elif echo "$current_crontab" | grep -qF "$(aid_backup_cron_cmd)"; then
+        log_info "Cron job: active (hourly, via aid-backup auto)"
     else
         log_warn "Cron job: not configured (run setup-cron to enable)"
     fi

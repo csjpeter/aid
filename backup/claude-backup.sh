@@ -187,17 +187,19 @@ backup_one_target() {
     if [ -d "$hourly_dest" ] && [ "$REFRESH" != true ]; then
         log_info "[$short_name] Hourly snapshot already exists: $hour_label"
     else
-        # An unmounted network source looks like an empty directory.
-        local first_entry
-        first_entry=$(find "$source_dir/" -mindepth 1 -print -quit)
-        if [ -z "$first_entry" ]; then
-            log_error "[$short_name] Source is empty (not mounted?): $source_dir"
-            return 1
-        fi
-
         local link_dest_args=() latest rc=0
         latest=$(ls -1r "$HOURLY_DIR" | head -1)
         [ -n "$latest" ] && link_dest_args=("--link-dest=$HOURLY_DIR/$latest")
+
+        # An unmounted network source looks like an empty directory. Empty is
+        # an error only if the last snapshot had content; a folder that was
+        # always empty is fine.
+        if [ -n "$latest" ] \
+            && [ -z "$(find "$source_dir/" -mindepth 1 -print -quit)" ] \
+            && [ -n "$(find "$HOURLY_DIR/$latest/" -mindepth 1 -print -quit)" ]; then
+            log_error "[$short_name] Source became empty (not mounted?): $source_dir"
+            return 1
+        fi
 
         rsync -a --delete "${RSYNC_EXCLUDES[@]}" "${link_dest_args[@]}" \
             "$source_dir/" "$partial/" || rc=$?

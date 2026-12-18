@@ -51,8 +51,8 @@ Only one `auto` run is active at a time (`flock`).
 
 - A Claude snapshot gets a name only when it is complete. A failed or partial
   copy stays in `hourly/.partial` (one, reused), and nothing is promoted or
-  pruned, so an incomplete backup never pushes out a good one. An empty source
-  (unmounted network folder) counts as a failure.
+  pruned, so an incomplete backup never pushes out a good one. A source that
+  became empty (unmounted network folder) counts as a failure.
 - `~/.claude/jobs/*/tmp` (scratch space of background jobs) is not backed up.
 - `github-sync.sh` never deletes a local branch, tag or commit; a force push
   on the remote is saved as a `backup/<timestamp>/...` tag; only fast-forward

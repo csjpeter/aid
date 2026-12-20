@@ -49,10 +49,21 @@ Only one `auto` run is active at a time (`flock`).
 
 ## Guarantees
 
-- A Claude snapshot gets a name only when it is complete. A failed or partial
-  copy stays in `hourly/.partial` (one, reused), and nothing is promoted or
-  pruned, so an incomplete backup never pushes out a good one. A source that
-  became empty (unmounted network folder) counts as a failure.
+- A Claude snapshot is ONE file, `<tier>/<label>.tar.gz`. For an sshfs-mounted
+  source (`~/.claude` is normally a mount of t14's) `tar` runs on the sshfs
+  host, reading its local disk, and the compressed stream comes here: no
+  per-file traffic over sshfs. Daily/weekly/monthly entries are hard links to
+  the hourly file (no copy, no extra space). A copy of `~/backup` that does not
+  keep hard links (rsync without `-H`) still sees a handful of large files,
+  not thousands of small ones per snapshot.
+- A Claude snapshot gets a name only when it is complete: the archive is written
+  to `hourly/.partial.tar.gz` (one, overwritten), must pass `gzip -t`, and only
+  then is renamed. On a failure nothing is promoted or pruned, so an incomplete
+  backup never pushes out a good one. A source that became empty (unmounted
+  network folder) counts as a failure. `tar` exit 1 (a file changed while being
+  read) is a warning, not a failure.
+- Snapshots of the earlier directory format (rsync `--link-dest`) are still
+  listed, promoted, pruned and restored; they age out by the normal retention.
 - `~/.claude/jobs/*/tmp` (scratch space of background jobs) is not backed up.
 - `github-sync.sh` never deletes a local branch, tag or commit; a force push
   on the remote is saved as a `backup/<timestamp>/...` tag; only fast-forward
@@ -68,7 +79,7 @@ Only one `auto` run is active at a time (`flock`).
 ## Restore
 
 - Claude config: `claude-backup.sh restore [SNAPSHOT]` (the current directory is
-  kept as `<dir>.bak`).
+  kept as `<dir>.bak`). By hand: `tar -xzpf <snapshot>.tar.gz -C <dest>`.
 - t14 repo: `git clone ~/backup/t14/repos/<name>.git <dest>`.
 - t14 folder: copy back from `~/backup/t14/files/<name>/daily/<date>/`.
 - GitHub repo: it is a normal clone in `~/backup/github/<repo>`.

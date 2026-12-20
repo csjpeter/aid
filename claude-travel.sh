@@ -94,7 +94,11 @@ fill_from_backup() {          # $1 = target path relative to $HOME
     latest=$(ls -1r "$root/hourly" | head -1)
     [ -n "$latest" ] || { log_error "No snapshot in $root/hourly"; exit 1; }
     log_info "Using local snapshot $root/hourly/$latest"
-    run rsync -a "$root/hourly/$latest/" "$HOME/$t/"
+    if [ -d "$root/hourly/$latest" ]; then          # old directory format
+        run rsync -a "$root/hourly/$latest/" "$HOME/$t/"
+    else
+        run tar -xzpf "$root/hourly/$latest" -C "$HOME/$t"
+    fi
 }
 
 cmd_go() {

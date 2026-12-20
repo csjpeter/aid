@@ -1,7 +1,9 @@
 #!/bin/bash
 # Tiered backup of ~/.claude and ~/.local/share/claude-userdata.
 # Retention: hourly (24 h), daily (7 d), weekly (4 w), monthly (12 m).
-# Uses rsync --link-dest for space-efficient snapshots.
+# Each snapshot is ONE file: a tar.gz made where the data lives (on the sshfs
+# host for a mounted source, so the files are read locally there) and streamed
+# here. Higher tiers are hard links to the hourly file: no copy, no extra space.
 set -euo pipefail
 
 GREEN='\033[0;32m'; YELLOW='\033[0;33m'; RED='\033[0;31m'; PURPLE='\033[0;35m'; NC='\033[0m'
@@ -19,7 +21,9 @@ BACKUP_TARGETS=(
 )
 
 # Scratch space of background jobs (clones, build trees): never worth keeping.
-RSYNC_EXCLUDES=(--exclude='/jobs/*/tmp/')
+# Member names start with ./ (tar -C DIR .); anchored, '*' does not match '/'.
+TAR_EXCLUDES=(--anchored --no-wildcards-match-slash --exclude='./jobs/*/tmp')
+SNAP_EXT=".tar.gz"
 
 # --refresh: update the current hour's snapshot even if it already exists
 REFRESH=false
@@ -67,9 +71,11 @@ Tiers (per backup target):
   weekly/    One snapshot per ISO week, keep 4 (covers ~1 month)
   monthly/   One snapshot per month, keep 12 (covers 1 year)
 
-Snapshots use rsync --link-dest so only changed files consume new space.
-Daily/weekly/monthly backups are hard-linked copies of the hourly snapshot
-and require no extra I/O.
+Each snapshot is one file, <label>.tar.gz. For an sshfs-mounted source the
+archive is made on the sshfs host (tar runs there, on its local disk) and
+streamed here; otherwise it is made locally. Daily/weekly/monthly entries are
+hard links to the hourly file: no copy, no extra space, no extra I/O.
+Older snapshots in the directory format are still listed, pruned and restored.
 
 Environment:
   BACKUP_ROOT            Override backup root for ~/.claude (default: ~/backup/claude)
@@ -84,7 +90,7 @@ Usage: $(basename "$0") restore [SNAPSHOT]
 
 Restore a backup snapshot to its original location.
 
-  SNAPSHOT   Tier-qualified name, e.g. hourly/2026-03-23_1400
+  SNAPSHOT   Tier-qualified name, e.g. hourly/2026-03-23_1400.tar.gz
              If omitted, an interactive list of all targets is shown.
 
 The current directory is renamed to <dir>.bak before restoring.
@@ -146,6 +152,45 @@ prune_dir() {
     fi
 }
 
+# Does a tier directory hold a snapshot with this label (either format)?
+snapshot_exists() {
+    [ -e "$1/$2$SNAP_EXT" ] || [ -d "$1/$2" ]
+}
+
+# Did the snapshot hold any content? An archive of an empty directory has one
+# member, "./". Only the first two members are read: head stops tar early.
+snapshot_has_content() {
+    local snap="$1" members rc=0
+    if [ -d "$snap" ]; then
+        [ -n "$(find "$snap/" -mindepth 1 -print -quit)" ]
+        return
+    fi
+    members=$(tar -tzf "$snap" | head -n 2) || rc=$?
+    # 141: tar stopped by SIGPIPE once head had its two lines.
+    if (( rc != 0 && rc != 141 )); then
+        log_error "Cannot read snapshot $snap (tar exit $rc)"
+        return 2
+    fi
+    (( $(wc -l <<<"$members") >= 2 ))
+}
+
+# Write a tar.gz of source_dir to stdout. An sshfs mount point is archived on
+# its host, from the real directory there.
+archive_source() {
+    local source_dir="$1" fstype="" src="" mnt
+    if mnt=$(findmnt -n -o FSTYPE,SOURCE --mountpoint "$source_dir"); then
+        read -r fstype src <<<"$mnt"
+    fi
+    if [ "$fstype" = "fuse.sshfs" ]; then
+        local host="${src%%:*}" rpath="${src#*:}"
+        local remote_cmd
+        remote_cmd=$(printf '%q ' tar "${TAR_EXCLUDES[@]}" -czf - -C "${rpath:-.}" .)
+        ssh -o BatchMode=yes "$host" "$remote_cmd"
+    else
+        tar "${TAR_EXCLUDES[@]}" -czf - -C "$source_dir" .
+    fi
+}
+
 # Resolve the absolute path of this script (for cron entry).
 script_path() {
     readlink -f "$0"
@@ -182,70 +227,72 @@ backup_one_target() {
 
     # ── Hourly snapshot ──────────────────────────────────────────────────────
 
-    # Only a complete snapshot gets a name. It is built in a hidden directory,
-    # which is not counted, promoted or restored. On any failure that directory
-    # stays (a single one, reused by the next run) and NOTHING is pruned, so an
-    # incomplete backup can never push out a good one.
-    local hourly_dest="$HOURLY_DIR/$hour_label"
-    local partial="$HOURLY_DIR/.partial"
+    # Only a complete snapshot gets a name. It is written to a hidden file,
+    # which is not counted, promoted or restored. On any failure that file
+    # stays (a single one, overwritten by the next run) and NOTHING is pruned,
+    # so an incomplete backup can never push out a good one.
+    local hourly_dest="$HOURLY_DIR/$hour_label$SNAP_EXT"
+    local partial="$HOURLY_DIR/.partial$SNAP_EXT"
 
-    if [ -d "$hourly_dest" ] && [ "$REFRESH" != true ]; then
+    if snapshot_exists "$HOURLY_DIR" "$hour_label" && [ "$REFRESH" != true ]; then
         log_info "[$short_name] Hourly snapshot already exists: $hour_label"
     else
-        local link_dest_args=() latest rc=0
+        local latest rc=0
         latest=$(ls -1r "$HOURLY_DIR" | head -1)
-        [ -n "$latest" ] && link_dest_args=("--link-dest=$HOURLY_DIR/$latest")
 
         # An unmounted network source looks like an empty directory. Empty is
         # an error only if the last snapshot had content; a folder that was
         # always empty is fine.
         if [ -n "$latest" ] \
-            && [ -z "$(find "$source_dir/" -mindepth 1 -print -quit)" ] \
-            && [ -n "$(find "$HOURLY_DIR/$latest/" -mindepth 1 -print -quit)" ]; then
-            log_error "[$short_name] Source became empty (not mounted?): $source_dir"
-            return 1
+            && [ -z "$(find "$source_dir/" -mindepth 1 -print -quit)" ]; then
+            local had=0
+            snapshot_has_content "$HOURLY_DIR/$latest" || had=$?
+            if (( had == 0 )); then
+                log_error "[$short_name] Source became empty (not mounted?): $source_dir"
+                return 1
+            elif (( had != 1 )); then
+                return 1
+            fi
         fi
 
-        rsync -a --delete "${RSYNC_EXCLUDES[@]}" "${link_dest_args[@]}" \
-            "$source_dir/" "$partial/" || rc=$?
+        archive_source "$source_dir" > "$partial" || rc=$?
 
-        # 24: files vanished while copying, normal for a directory in use.
-        if (( rc != 0 && rc != 24 )); then
-            log_error "[$short_name] INCOMPLETE backup (rsync exit $rc), kept in $partial; nothing pruned"
+        # 1: a file changed while it was read, normal for a directory in use.
+        if (( rc != 0 && rc != 1 )); then
+            log_error "[$short_name] INCOMPLETE backup (tar exit $rc), kept in $partial; nothing pruned"
             return "$rc"
         fi
-        if [ -d "$hourly_dest" ]; then
+        (( rc == 0 )) || log_warn "[$short_name] Some files changed while being archived (tar exit 1)"
+        # A cut stream fails the gzip check; tar alone cannot see it here.
+        if ! gzip -t "$partial"; then
+            log_error "[$short_name] INCOMPLETE backup (corrupt archive), kept in $partial; nothing pruned"
+            return 1
+        fi
+        if [ -d "$HOURLY_DIR/$hour_label" ]; then
             ( cd "$HOURLY_DIR" && rm -rf -- "${hour_label:?}" )
         fi
-        mv "$partial" "$hourly_dest"
-        # rsync -a copies the source's mtime to the directory; irrelevant here,
-        # snapshots are ordered by name.
-        log_info "[$short_name] Created hourly backup: $hour_label"
+        # mv replaces the old name only: a daily/weekly/monthly hard link to the
+        # previous file of this hour keeps that file.
+        mv -f "$partial" "$hourly_dest"
+        log_info "[$short_name] Created hourly backup: $hour_label$SNAP_EXT ($(du -h "$hourly_dest" | cut -f1))"
     fi
 
-    # ── Promote to daily ─────────────────────────────────────────────────────
+    # The snapshot of this hour, in whichever format it exists.
+    [ -e "$hourly_dest" ] || hourly_dest="$HOURLY_DIR/$hour_label"
 
-    local daily_dest="$DAILY_DIR/$day_label"
-    if [ ! -d "$daily_dest" ]; then
-        cp -al "$hourly_dest" "$daily_dest"
-        log_info "[$short_name] Promoted to daily:   $day_label"
-    fi
+    # ── Promote: a hard link to the hourly file (cp -al for the old format) ──
 
-    # ── Promote to weekly ────────────────────────────────────────────────────
-
-    local weekly_dest="$WEEKLY_DIR/$week_label"
-    if [ ! -d "$weekly_dest" ]; then
-        cp -al "$hourly_dest" "$weekly_dest"
-        log_info "[$short_name] Promoted to weekly:  $week_label"
-    fi
-
-    # ── Promote to monthly ───────────────────────────────────────────────────
-
-    local monthly_dest="$MONTHLY_DIR/$month_label"
-    if [ ! -d "$monthly_dest" ]; then
-        cp -al "$hourly_dest" "$monthly_dest"
-        log_info "[$short_name] Promoted to monthly: $month_label"
-    fi
+    local tier_dir label
+    for tier_dir in "$DAILY_DIR:$day_label" "$WEEKLY_DIR:$week_label" "$MONTHLY_DIR:$month_label"; do
+        label="${tier_dir#*:}"; tier_dir="${tier_dir%%:*}"
+        snapshot_exists "$tier_dir" "$label" && continue
+        if [ -d "$hourly_dest" ]; then
+            cp -al "$hourly_dest" "$tier_dir/$label"
+        else
+            ln "$hourly_dest" "$tier_dir/$label$SNAP_EXT"
+        fi
+        log_info "[$short_name] Promoted to ${tier_dir##*/}: $label"
+    done
 
     # ── Prune ────────────────────────────────────────────────────────────────
 
@@ -324,7 +371,7 @@ cmd_restore() {
         local restore_source="" restore_root=""
         for target in "${BACKUP_TARGETS[@]}"; do
             local source_dir="${target%%:*}" backup_root="${target#*:}"
-            if [ -d "$backup_root/$snapshot" ]; then
+            if [ -e "$backup_root/$snapshot" ]; then
                 restore_source="$source_dir"
                 restore_root="$backup_root"
                 break
@@ -353,7 +400,11 @@ cmd_restore() {
         log_info "Current ~/$short_name renamed to ~/${short_name}.bak"
     fi
     mkdir -p "$restore_source"
-    rsync -a "$src/" "$restore_source/"
+    if [ -d "$src" ]; then
+        rsync -a "$src/" "$restore_source/"
+    else
+        tar -xzpf "$src" -C "$restore_source"
+    fi
     log_info "Restore complete."
 }
 
